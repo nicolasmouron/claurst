@@ -21,8 +21,9 @@ struct GrepInput {
     file_type: Option<String>,
     #[serde(default)]
     glob: Option<String>,
-    #[serde(default = "default_output_mode")]
-    output_mode: String,
+    /// `None`: lines for a single file, paths for a directory (see `mode_for`).
+    #[serde(default)]
+    output_mode: Option<String>,
     #[serde(default)]
     context: Option<usize>,
     #[serde(default, rename = "-i")]
@@ -35,8 +36,16 @@ struct GrepInput {
     multiline: bool,
 }
 
-fn default_output_mode() -> String {
-    "files_with_matches".to_string()
+/// Output mode when none is given: the numbered matching lines when the path
+/// is one file (searching a file already named is asking where in it; the
+/// old default answered with the file name alone, which a model read as "no
+/// match" and then read the whole file), file paths for a directory.
+fn mode_for(given: Option<&str>, single_file: bool) -> String {
+    match given {
+        Some(mode) => mode.to_string(),
+        None if single_file => "content".to_string(),
+        None => "files_with_matches".to_string(),
+    }
 }
 
 /// Map file type shorthand to extensions (similar to ripgrep --type).
@@ -78,8 +87,11 @@ impl Tool for GrepTool {
     fn description(&self) -> &str {
         "A powerful search tool built on regex. Supports full regex syntax. \
          Filter files with the `glob` parameter or `type` parameter. Output \
-         modes: \"content\" shows matching lines, \"files_with_matches\" shows \
-         only file paths (default), \"count\" shows match counts."
+         modes: \"content\" shows the matching lines with their numbers (default \
+         when `path` is a single file), \"files_with_matches\" shows only the paths \
+         of the files that match (default for a directory), \"count\" shows match \
+         counts. To look at part of a large file, grep it for the place, then Read \
+         with offset and limit around the line numbers found."
     }
 
     fn permission_level(&self) -> PermissionLevel {
@@ -109,7 +121,7 @@ impl Tool for GrepTool {
                 "output_mode": {
                     "type": "string",
                     "enum": ["content", "files_with_matches", "count"],
-                    "description": "Output mode (default: files_with_matches)"
+                    "description": "Output mode (default: content when path is a file, files_with_matches for a directory)"
                 },
                 "context": {
                     "type": "number",
@@ -207,13 +219,14 @@ impl Tool for GrepTool {
                 &search_path,
                 &content,
                 &regex,
-                &params.output_mode,
+                &mode_for(params.output_mode.as_deref(), true),
                 context_lines,
                 show_line_numbers,
             );
         }
 
         // Walk directory tree
+        let mode = mode_for(params.output_mode.as_deref(), false);
         let roots = ctx.workspace_roots();
         let mut results: Vec<String> = Vec::new();
         let mut match_count = 0usize;
@@ -291,7 +304,7 @@ impl Tool for GrepTool {
                 continue;
             }
 
-            match params.output_mode.as_str() {
+            match mode.as_str() {
                 "files_with_matches" => {
                     results.push(path.display().to_string());
                     match_count += 1;
@@ -341,6 +354,16 @@ impl Tool for GrepTool {
         }
 
         let output = results.join("\n");
+        if mode == "files_with_matches" {
+            // Say what the list is: a bare path read as an error or a miss.
+            return ToolResult::success(capped_output(format!(
+                "{} file{} contain{} a match (paths only; use output_mode \"content\" to see the lines):\n{}",
+                results.len(),
+                if results.len() == 1 { "" } else { "s" },
+                if results.len() == 1 { "s" } else { "" },
+                output
+            )));
+        }
         ToolResult::success(capped_output(output))
     }
 }
@@ -392,6 +415,40 @@ fn capped_output(output: String) -> String {
 const MAX_MATCH_LINE_BYTES: usize = 2000;
 
 #[cfg(test)]
+mod default_mode_tests {
+    use super::*;
+    use crate::test_support::allow_all_context;
+    use serde_json::json;
+
+    async fn grep(dir: &std::path::Path, input: Value) -> ToolResult {
+        GrepTool.execute(input, &allow_all_context(dir.to_path_buf())).await
+    }
+
+    #[tokio::test]
+    async fn a_single_file_shows_its_numbered_matching_lines_by_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("ui.rs");
+        std::fs::write(&file, "fn a() {}\nenum WorkResult {}\nfn b() {}\n").unwrap();
+        let res = grep(dir.path(), json!({ "pattern": "WorkResult", "path": file.to_string_lossy() })).await;
+        assert!(!res.is_error, "{}", res.content);
+        assert_eq!(res.content, "2:enum WorkResult {}");
+        let res = grep(dir.path(), json!({ "pattern": "WorkResult", "path": file.to_string_lossy(), "output_mode": "files_with_matches" })).await;
+        assert!(res.content.ends_with("ui.rs contains 1 matching line (use output_mode \"content\" to see them)."), "{}", res.content);
+    }
+
+    #[tokio::test]
+    async fn a_directory_lists_files_and_says_so() {
+        // Not `tempdir()`: its `.tmp…` name is hidden, and the walk skips hidden paths.
+        let dir = tempfile::Builder::new().prefix("grep").tempdir().unwrap();
+        std::fs::write(dir.path().join("a.rs"), "WorkResult\n").unwrap();
+        std::fs::write(dir.path().join("b.rs"), "nothing\n").unwrap();
+        let res = grep(dir.path(), json!({ "pattern": "WorkResult", "path": dir.path().to_string_lossy() })).await;
+        assert!(res.content.starts_with("1 file contains a match (paths only;"), "{}", res.content);
+        assert!(res.content.contains("a.rs") && !res.content.contains("b.rs"), "{}", res.content);
+    }
+}
+
+#[cfg(test)]
 mod cap_tests {
     use super::*;
 
@@ -435,7 +492,12 @@ impl GrepTool {
         }
 
         match output_mode {
-            "files_with_matches" => ToolResult::success(path.display().to_string()),
+            "files_with_matches" => ToolResult::success(format!(
+                "{} contains {} matching line{} (use output_mode \"content\" to see them).",
+                path.display(),
+                matching_lines.len(),
+                if matching_lines.len() == 1 { "" } else { "s" }
+            )),
             "count" => ToolResult::success(format!(
                 "{}:{}",
                 path.display(),
