@@ -227,6 +227,10 @@ impl Tool for FileEditTool {
             if replacements != 1 { "s" } else { "" },
             if tier == "exact" { "" } else { "; matched after ignoring trailing whitespace" }
         );
+        // Show what the file now reads around the change, after the formatter:
+        // the model otherwise re-reads the file to see it.
+        let after = std::fs::read_to_string(&real).unwrap_or(new_content);
+        let msg = crate::edit_snippet::with_snippet(msg, &original, &after);
 
         ToolResult::success(msg).with_metadata(json!({
             "file_path": path.display().to_string(),
