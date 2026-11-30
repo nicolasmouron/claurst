@@ -341,7 +341,70 @@ impl Tool for GrepTool {
         }
 
         let output = results.join("\n");
-        ToolResult::success(output)
+        ToolResult::success(capped_output(output))
+    }
+}
+
+/// Bound a search result: each line to [`MAX_MATCH_LINE_BYTES`] (minified files have
+/// lines of hundreds of KiB) and the whole output to two output windows (see
+/// `claurst_core::truncate::output_window_bytes`), with a note saying how to narrow
+/// the search. A pattern as broad as "x" over a dependency's sources returned 450 KB,
+/// enough to force a compaction in the middle of a task.
+fn capped_output(output: String) -> String {
+    let max = 2 * claurst_core::truncate::output_window_bytes();
+    let mut lines_cut = false;
+    let mut out = String::with_capacity(output.len().min(max) + 200);
+    for line in output.split('\n') {
+        let line = if line.len() > MAX_MATCH_LINE_BYTES {
+            lines_cut = true;
+            let mut end = MAX_MATCH_LINE_BYTES;
+            while !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            &line[..end]
+        } else {
+            line
+        };
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    if out.len() <= max {
+        if lines_cut {
+            out.push_str("\n[long lines were cut]");
+        }
+        return out;
+    }
+    let mut end = out[..max].rfind('\n').unwrap_or(max);
+    while !out.is_char_boundary(end) {
+        end -= 1;
+    }
+    let omitted = out.len() - end;
+    out.truncate(end);
+    out.push_str(&format!(
+        "\n[search output cut: {omitted} more bytes. Narrow the pattern or the path, use output_mode \"files_with_matches\", or set head_limit]"
+    ));
+    out
+}
+
+/// Longest part of one matching line kept in a search result.
+const MAX_MATCH_LINE_BYTES: usize = 2000;
+
+#[cfg(test)]
+mod cap_tests {
+    use super::*;
+
+    #[test]
+    fn a_huge_search_result_is_cut_with_a_note() {
+        let big = (0..20_000).map(|i| format!("src/f.rs:{i}:let x = {i};")).collect::<Vec<_>>().join("\n");
+        let out = capped_output(big);
+        assert!(out.len() <= 2 * claurst_core::truncate::output_window_bytes() + 200, "{}", out.len());
+        assert!(out.ends_with("or set head_limit]"));
+        let long = format!("a.min.js:1:{}", "x".repeat(10_000));
+        let out = capped_output(long);
+        assert!(out.len() < 2100 && out.ends_with("[long lines were cut]"));
+        assert_eq!(capped_output("a:1:x".to_string()), "a:1:x");
     }
 }
 
@@ -394,7 +457,7 @@ impl GrepTool {
                         results.push("--".to_string());
                     }
                 }
-                ToolResult::success(results.join("\n"))
+                ToolResult::success(capped_output(results.join("\n")))
             }
         }
     }
