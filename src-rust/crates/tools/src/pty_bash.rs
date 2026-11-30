@@ -251,9 +251,7 @@ async fn run_in_background(
             // kill_on_drop: when the timeout drops this future the child must die
             // with it, otherwise a timed-out background command leaks (#220).
             let child = if cfg!(windows) {
-                Command::new("cmd")
-                    .arg("/C")
-                    .arg(&command_clone)
+                cmd_shell(&command_clone)
                     .current_dir(&cwd)
                     .envs(CHILD_ENV)
                     .stdout(Stdio::piped())
@@ -873,6 +871,24 @@ fn kill_process_tree(pid: u32) {
         .status();
 }
 
+/// `cmd /S /C "<command>"`, the command reaching cmd.exe exactly as written.
+///
+/// `Command::arg` quotes for the MSVC argument rules, turning each `"` of the
+/// command into `\"`; cmd.exe does not read that escape, so the backslashes
+/// reached the program: `powershell -Command "Get-Date"` gave PowerShell the
+/// string `"Get-Date"`, which it printed instead of running (with `$vars`
+/// expanded to nothing), and every quoted argument (`git commit -m "…"`,
+/// `findstr "a b"`) arrived with stray backslashes. With `/S`, cmd.exe strips
+/// only the outer pair of quotes and runs the rest unchanged.
+fn cmd_shell(command: &str) -> Command {
+    let mut cmd = Command::new("cmd");
+    #[cfg(windows)]
+    cmd.raw_arg(format!("/S /C \"{}\"", command));
+    #[cfg(not(windows))]
+    cmd.arg("/C").arg(command);
+    cmd
+}
+
 #[cfg(windows)]
 async fn run_windows_fallback(
     command: &str,
@@ -881,9 +897,7 @@ async fn run_windows_fallback(
     timeout_ms: u64,
     spill_dir: &Path,
 ) -> ToolResult {
-    let mut child = match Command::new("cmd")
-        .arg("/C")
-        .arg(command)
+    let mut child = match cmd_shell(command)
         .current_dir(effective_cwd)
         .envs(CHILD_ENV)
         .stdout(Stdio::piped())
@@ -989,6 +1003,17 @@ impl Tool for PtyBashTool {
     }
 
     fn description(&self) -> &str {
+        // On Windows the command runs in cmd.exe (no bash, no PTY): say so, or
+        // the model writes bash or PowerShell syntax that cmd.exe cannot run.
+        if cfg!(windows) {
+            return "Executes a command with cmd.exe (this is Windows: there is no bash here) and returns \
+                    its output. Use cmd syntax: `dir`, `type`, `findstr`, `cd dir && cmd`, `%VAR%`. For \
+                    PowerShell syntax (`$var`, `Get-ChildItem`, `| Select-Object`) use the PowerShell tool \
+                    instead; to search or read files, prefer Grep, Glob and Read. Large output is cut to its \
+                    first and last lines and the full output is saved to a file named in a trailing \
+                    `Full output: <path>` line; read that file with offset/limit. Run unrelated commands as \
+                    separate calls. Use for builds, tests, git and other programs.";
+        }
         "Executes a given bash command in a real terminal (PTY) and returns its output. \
          The working directory and exported variables persist between commands. Pagers are \
          disabled, so git and man never wait for input. Large output \
@@ -2036,5 +2061,30 @@ mod windows_tests {
             );
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
+    }
+
+    async fn run(command: &str) -> ToolResult {
+        let spill_dir = tempfile::tempdir().unwrap();
+        run_windows_fallback(command, &std::env::temp_dir(), Duration::from_secs(60), 60_000, spill_dir.path()).await
+    }
+
+    /// Double quotes reach the program as written: cmd.exe does not read the
+    /// `\"` escape that `Command::arg` used to add.
+    #[tokio::test]
+    async fn quoted_arguments_reach_the_program_unchanged() {
+        let res = run(r#"echo "a b""#).await;
+        assert!(!res.is_error, "{}", res.content);
+        assert_eq!(res.content.trim(), r#""a b""#);
+        let res = run(r#"findstr /c:"needle" nul & echo done"#).await;
+        assert!(!res.content.contains('\\'), "{}", res.content);
+    }
+
+    /// `powershell -Command "…"` runs the command (it used to print it back,
+    /// with `$vars` expanded to nothing).
+    #[tokio::test]
+    async fn powershell_command_from_cmd_runs() {
+        let res = run(r#"powershell -NoProfile -Command "$x = 6 * 7; Write-Output $x""#).await;
+        assert!(!res.is_error, "{}", res.content);
+        assert_eq!(res.content.trim(), "42", "{}", res.content);
     }
 }
