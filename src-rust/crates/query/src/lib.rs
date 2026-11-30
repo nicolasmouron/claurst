@@ -204,6 +204,12 @@ pub struct QueryConfig {
     /// Sandbox line for the dynamic system prompt (#470). Always filled by
     /// `run_query_loop` from the tool context's sandbox settings.
     pub sandbox_state: Option<String>,
+    /// Cache warm-up: build and send this loop's first request exactly as a
+    /// real turn would (same system prompt, tools and history), then stop at
+    /// the first response without touching the conversation. A local server's
+    /// prefix cache (llama.cpp, vLLM) then already holds the system prompt and
+    /// tools when the user's first message arrives. Set by `_claurst/warm`.
+    pub warm_only: bool,
 }
 
 impl Default for QueryConfig {
@@ -243,6 +249,7 @@ impl Default for QueryConfig {
             session_journal: None,
             is_subagent: false,
             sandbox_state: None,
+            warm_only: false,
         }
     }
 }
@@ -1902,6 +1909,11 @@ pub async fn run_query_loop(
             }
         }
 
+        // Cache warm-up: the request is what mattered; keep nothing.
+        if config.warm_only {
+            return QueryOutcome::EndTurn { message: assistant_msg, usage };
+        }
+
         // Append assistant message to conversation
         messages.push(assistant_msg.clone());
         persist_step(config, messages);
@@ -2468,6 +2480,7 @@ mod tests {
             auto_compact: true,
             session_journal: None,
             is_subagent: false,
+            warm_only: false,
             sandbox_state: None,
         }
     }

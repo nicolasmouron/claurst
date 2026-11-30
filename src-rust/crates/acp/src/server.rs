@@ -120,6 +120,11 @@ impl AgentServer {
                     None => serde_json::json!({ "queued": false }),
                 })
             }
+            crate::extensions::WARM => {
+                let req: WarmRequest = parse_params(params)?;
+                let session = self.session_for(&req.session_id)?;
+                Ok(serde_json::json!({ "warming": crate::prompt::warm(session) }))
+            }
             crate::extensions::UNQUEUE_MESSAGE => {
                 let req: UnqueueMessage = parse_params(params)?;
                 let session = self.session_for(&req.session_id)?;
@@ -186,7 +191,7 @@ impl AgentServer {
                     .mcp_capabilities(acp::McpCapabilities::new())
                     // Input can be queued into a running prompt (extensions.rs).
                     .meta(
-                        serde_json::json!({ "claurst": { "queueMessages": true, "sessionModel": true, "sessionAgents": true } })
+                        serde_json::json!({ "claurst": { "queueMessages": true, "sessionModel": true, "sessionAgents": true, "warmCache": true } })
                             .as_object()
                             .cloned(),
                     ),
@@ -360,6 +365,12 @@ impl AgentServer {
         let ext = ClientExtensions::from_capabilities(&self.client_capabilities.read());
         crate::prompt::handle(self.connection.clone(), session, req, ext).await
     }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WarmRequest {
+    session_id: acp::SessionId,
 }
 
 #[derive(serde::Deserialize)]

@@ -437,6 +437,34 @@ async fn prompt_after_cancel_runs_normally() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn warm_sends_the_real_prefix_and_keeps_nothing() {
+    let _home = isolated_home().await;
+    let cwd = scratch_dir("warm");
+    let provider = ScriptedProvider::new(vec![Step::Text("x"), Step::Text("real answer")]);
+    let client = Client::start(scripted_runtime(&cwd, provider.clone()));
+    let session_id = client.new_session(&cwd).await;
+
+    let warmed = client.call(crate::extensions::WARM, json!({ "sessionId": session_id })).await;
+    assert_eq!(warmed["result"]["warming"], true, "{warmed}");
+    provider.wait_started().await;
+    // The warm-up request: same system prompt and tools as a turn, a placeholder user message, one token.
+    let warm = provider.requests.lock()[0].clone();
+    assert_eq!(warm.max_tokens, 1);
+    assert!(warm.system_prompt.is_some());
+    assert_eq!(warm.messages.len(), 1);
+
+    // Nothing was kept: the real prompt starts from an empty history and its prefix matches the warm-up's.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let reply = client.prompt(&session_id, "hello").await;
+    assert_eq!(stop_reason(&reply), acp::StopReason::EndTurn);
+    let requests = provider.requests.lock().clone();
+    let real = requests.last().unwrap();
+    assert_eq!(real.messages.len(), 1, "the warm-up must not leave messages behind");
+    assert_eq!(real.system_prompt.as_ref().map(|s| format!("{s:?}")), warm.system_prompt.as_ref().map(|s| format!("{s:?}")));
+    assert_eq!(real.tools.len(), warm.tools.len());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_prompt_on_one_session_is_rejected() {
     let _home = isolated_home().await;
     let cwd = scratch_dir("busy");

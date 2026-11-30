@@ -23,6 +23,86 @@ use crate::extensions::{self, ClientExtensions};
 use crate::runtime::AgentRuntime;
 use crate::sessions::SessionState;
 
+/// `_claurst/warm`: send the session's next request ahead of time — the same
+/// system prompt, tools and history a prompt would send, plus a one-character
+/// user message — with a one-token answer, and keep nothing. Started when the
+/// user begins typing, it lets a local server (llama.cpp, vLLM) read the long
+/// shared prefix (system prompt and tools, often 10 000 tokens and more) while
+/// the user is still writing; the real first message then only reads what is
+/// new. Best effort: errors are logged and the session is left untouched.
+/// Returns `false` when a prompt is already running (nothing to warm).
+pub fn warm(session: Arc<SessionState>) -> bool {
+    if session.is_busy() {
+        return false;
+    }
+    tokio::spawn(async move {
+        let runtime = &session.runtime;
+        let options = session.options.lock().clone();
+        let mut config = runtime.config.clone();
+        options.apply_config(&mut config);
+        let mut query_config = runtime.query_config.clone();
+        options.apply_query_with_agent(&mut query_config, &config);
+        let agent_tools = query_config
+            .agent_definition
+            .as_ref()
+            .and_then(|agent| crate::options::tools_for_access(runtime.tools.as_slice(), &agent.access));
+        let tools = agent_tools.as_deref().unwrap_or(runtime.tools.as_slice());
+        let mut messages: Vec<Message> = session.messages.lock().clone();
+        messages.push(Message::user(".".to_string()));
+        let permission_handler: Arc<dyn claurst_core::PermissionHandler> = Arc::new(
+            ManagedInteractivePermissionHandler::new(session.permission_manager.clone()),
+        );
+        let cancel = CancellationToken::new();
+        let tool_ctx = ToolContext {
+            working_dir: session.cwd.clone(),
+            permission_mode: config.permission_mode.clone(),
+            permission_handler,
+            cost_tracker: runtime.cost_tracker.clone(),
+            session_id: session.session_id.0.to_string(),
+            file_history: session.file_history.clone(),
+            current_turn: session.current_turn.clone(),
+            non_interactive: true,
+            mcp_manager: runtime.mcp_manager.clone(),
+            config,
+            managed_agent_config: runtime.config.managed_agents.clone(),
+            completion_notifier: None,
+            pending_permissions: None,
+            permission_manager: None,
+            user_question_tx: None,
+            cancel_token: cancel.clone(),
+            batch_rejection: Default::default(),
+        };
+        if let Some(extra) = session.append_system_prompt.lock().clone() {
+            query_config.append_system_prompt = Some(match query_config.append_system_prompt.take() {
+                Some(base) if !base.trim().is_empty() => format!("{base}{sep}{extra}", sep = "\n\n"),
+                _ => extra,
+            });
+        }
+        query_config.max_tokens = 1;
+        query_config.warm_only = true;
+        query_config.session_journal = None;
+        query_config.command_queue = None;
+        let started = std::time::Instant::now();
+        let outcome = claurst_query::run_query_loop(
+            runtime.api_client.as_ref(),
+            &mut messages,
+            tools,
+            &tool_ctx,
+            &query_config,
+            runtime.cost_tracker.clone(),
+            None,
+            cancel,
+            None,
+        )
+        .await;
+        match outcome {
+            QueryOutcome::Error(e) => debug!(error = %e, session_id = %session.session_id, "ACP: cache warm-up failed"),
+            _ => debug!(ms = started.elapsed().as_millis() as u64, session_id = %session.session_id, "ACP: cache warmed"),
+        }
+    });
+    true
+}
+
 /// Handle one `session/prompt` JSON-RPC call.
 ///
 /// Drives the full Claurst query loop with the session runtime's tools, MCP
