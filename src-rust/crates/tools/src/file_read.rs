@@ -252,7 +252,7 @@ async fn read_page(file: tokio::fs::File, start: usize, limit: usize) -> Result<
         }
         let text = std::str::from_utf8(raw).map_err(|_| PageError::Binary)?;
         let line = cut_line(text).into_owned();
-        if !page.lines.is_empty() && page.bytes + line.len() > MAX_OUTPUT_BYTES {
+        if !page.lines.is_empty() && page.bytes + line.len() > MAX_OUTPUT_BYTES.min(claurst_core::truncate::output_window_bytes()) {
             full = true;
             continue;
         }

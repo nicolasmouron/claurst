@@ -75,6 +75,39 @@ pub const OUTPUT_WINDOW_LINES: usize = 2000;
 /// Byte cap for each of the head and tail windows of bounded tool output (#442).
 pub const OUTPUT_WINDOW_BYTES: usize = 50 * 1024;
 
+/// Environment variable overriding [`OUTPUT_WINDOW_BYTES`] for this process:
+/// the byte cap of each window of a command's output and of one `Read` page.
+/// A client driving a small local model (short context, slow prompt reading)
+/// sets it lower so a single tool result cannot fill a quarter of the context.
+pub const OUTPUT_WINDOW_BYTES_ENV: &str = "CLAURST_TOOL_OUTPUT_BYTES";
+
+/// Byte cap of one output window: [`OUTPUT_WINDOW_BYTES_ENV`] when it holds a
+/// number of at least 4 KiB, otherwise [`OUTPUT_WINDOW_BYTES`]. Read once.
+pub fn output_window_bytes() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| window_bytes_from(std::env::var(OUTPUT_WINDOW_BYTES_ENV).ok().as_deref()))
+}
+
+fn window_bytes_from(value: Option<&str>) -> usize {
+    value
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 4096)
+        .unwrap_or(OUTPUT_WINDOW_BYTES)
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+
+    #[test]
+    fn the_window_cap_can_be_lowered_but_not_below_4_kib() {
+        assert_eq!(window_bytes_from(None), OUTPUT_WINDOW_BYTES);
+        assert_eq!(window_bytes_from(Some("12288")), 12288);
+        assert_eq!(window_bytes_from(Some("100")), OUTPUT_WINDOW_BYTES);
+        assert_eq!(window_bytes_from(Some("abc")), OUTPUT_WINDOW_BYTES);
+    }
+}
+
 /// Longest prefix of `text` holding at most `max_lines` lines and `max_bytes`
 /// bytes, ending on a char boundary.
 pub fn head_window(text: &str, max_lines: usize, max_bytes: usize) -> &str {
@@ -113,11 +146,12 @@ pub fn join_head_tail(head: &str, tail: &str, omitted: &str) -> String {
 /// window, an omission marker and the tail window (#442).
 pub fn bound_head_tail(text: &str) -> Option<String> {
     let lines = text.bytes().filter(|&b| b == b'\n').count() + 1;
-    if text.len() <= 2 * OUTPUT_WINDOW_BYTES && lines <= 2 * OUTPUT_WINDOW_LINES {
+    let bytes = output_window_bytes();
+    if text.len() <= 2 * bytes && lines <= 2 * OUTPUT_WINDOW_LINES {
         return None;
     }
-    let head = head_window(text, OUTPUT_WINDOW_LINES, OUTPUT_WINDOW_BYTES);
-    let tail = tail_window(&text[head.len()..], OUTPUT_WINDOW_LINES, OUTPUT_WINDOW_BYTES);
+    let head = head_window(text, OUTPUT_WINDOW_LINES, bytes);
+    let tail = tail_window(&text[head.len()..], OUTPUT_WINDOW_LINES, bytes);
     let omitted = text.len() - head.len() - tail.len();
     Some(join_head_tail(head, tail, &format!("{omitted} bytes")))
 }
