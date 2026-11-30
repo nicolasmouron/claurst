@@ -46,6 +46,9 @@ pub const SESSION_EVENT: &str = "_claurst/session_event";
 pub const QUEUE_MESSAGE: &str = "_claurst/queue_message";
 /// Request taking back a queued message not delivered yet.
 pub const UNQUEUE_MESSAGE: &str = "_claurst/unqueue_message";
+/// Request warming the session's prompt cache (`{ "sessionId" }` -> `{ "warming": bool }`),
+/// advertised as `agentCapabilities._meta.claurst.warmCache`; see `prompt::warm`.
+pub const WARM: &str = "_claurst/warm";
 
 /// `_meta.claurst.appendSystemPrompt` of a `session/new` or `session/load`
 /// request, when it is a non-blank string.
