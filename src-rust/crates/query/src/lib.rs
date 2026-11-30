@@ -1578,8 +1578,11 @@ pub async fn run_query_loop(
                             } else if batch_ctx.batch_rejection.is_rejected() {
                                 ToolResult::error(claurst_tools::BATCH_REJECTED_MSG)
                             } else {
-                                run_tool_with_hooks(&tool_name, tool_input, tools, &batch_ctx).await
+                                run_tool_with_hooks(&tool_name, tool_input.clone(), tools, &batch_ctx).await
                             };
+                            // A re-read of lines the history already shows comes back as a marker.
+                            let mut result = result;
+                            runner::reads::trim_reread(&tool_name, &tool_input, &mut result, &messages);
                             if let Some(ref tx) = event_tx {
                                 let _ = tx.send(QueryEvent::ToolEnd {
                                     tool_name: tool_name.clone(),
@@ -2211,6 +2214,10 @@ pub async fn run_query_loop(
                 for (p, mut result) in prepared.iter().zip(exec_results) {
                     if let (false, PreToolUse::Run { input, .. }) = (batch_cancelled, &p.call) {
                         post_tool_use(&p.name, input, &mut result, tool_ctx).await;
+                    }
+                    // A re-read of lines the history already shows comes back as a marker.
+                    if let PreToolUse::Run { input, .. } = &p.call {
+                        runner::reads::trim_reread(&p.name, input, &mut result, &messages);
                     }
 
                     if let Some(ref tx) = event_tx {

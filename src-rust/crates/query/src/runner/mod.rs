@@ -14,6 +14,7 @@ pub(crate) mod hooks;
 pub(crate) use hooks::*;
 pub(crate) mod compaction;
 pub(crate) use compaction::*;
+pub(crate) mod reads;
 pub(crate) mod route;
 pub(crate) use route::*;
 pub(crate) mod single;
