@@ -34,7 +34,7 @@ use tracing::debug;
 #[cfg(unix)]
 use crate::ShellState;
 #[cfg(unix)]
-use claurst_core::truncate::{head_window, join_head_tail, tail_window, OUTPUT_WINDOW_BYTES, OUTPUT_WINDOW_LINES};
+use claurst_core::truncate::{head_window, join_head_tail, tail_window, OUTPUT_WINDOW_LINES};
 #[cfg(unix)]
 use regex::Regex;
 #[cfg(unix)]
@@ -800,8 +800,9 @@ fn render_pty_output(captured: Captured, spill_path: &Path) -> (String, Vec<Stri
             let head_text = strip_ansi(&String::from_utf8_lossy(&head));
             let tail_text = strip_ansi(&String::from_utf8_lossy(tail));
             let tail_text = tail_text.strip_suffix('\n').unwrap_or(&tail_text);
-            let head = head_window(&head_text, OUTPUT_WINDOW_LINES, OUTPUT_WINDOW_BYTES);
-            let tail = tail_window(tail_text, OUTPUT_WINDOW_LINES, OUTPUT_WINDOW_BYTES);
+            let bytes = claurst_core::truncate::output_window_bytes();
+            let head = head_window(&head_text, OUTPUT_WINDOW_LINES, bytes);
+            let tail = tail_window(tail_text, OUTPUT_WINDOW_LINES, bytes);
             let omitted =
                 omitted + (head_text.len() - head.len() + tail_text.len() - tail.len()) as u64;
             let output = join_head_tail(head, tail, &format!("about {omitted} bytes"));
@@ -1711,7 +1712,7 @@ mod tests {
         assert!(result.content.contains("line\nEND\n\nFull output: "));
         assert!(result.content.contains("bytes omitted"));
         assert!(
-            result.content.len() <= 2 * OUTPUT_WINDOW_BYTES + 400,
+            result.content.len() <= 2 * claurst_core::truncate::OUTPUT_WINDOW_BYTES + 400,
             "result not bounded: {} bytes",
             result.content.len()
         );
