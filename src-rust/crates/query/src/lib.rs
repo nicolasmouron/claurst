@@ -1051,8 +1051,12 @@ pub async fn run_query_loop(
                     .map(|t| t as f32)
             })
             .or_else(|| {
+                // The effort's temperature (Low = 0) is tuned for Claude. Other
+                // models keep their server's default: Qwen and other open
+                // reasoning models degrade with greedy decoding (temperature 0)
+                // in thinking mode — longer, looping reasoning.
                 effective_effort_level
-                    .filter(|_| !thinking_is_adaptive)
+                    .filter(|_| !thinking_is_adaptive && effective_model.to_ascii_lowercase().contains("claude"))
                     .and_then(|el| el.temperature())
             });
         if let Some(t) = effective_temperature {
@@ -2658,6 +2662,19 @@ mod tests {
         let err_outcome = QueryOutcome::Error(claurst_core::error::ClaudeError::RateLimit);
         let s2 = format!("{:?}", err_outcome);
         assert!(s2.contains("Error"));
+    }
+
+    #[test]
+    fn test_self_hosted_providers_get_the_effort_as_reasoning_effort() {
+        use claurst_core::effort::EffortLevel;
+        let options = build_provider_options("custom-openai", "code", Some(EffortLevel::Low), None);
+        assert_eq!(options["reasoningEffort"], "low");
+        let options = build_provider_options("llamacpp", "qwen3", Some(EffortLevel::Max), None);
+        assert_eq!(options["reasoningEffort"], "high");
+        // No effort chosen: nothing is sent, the server decides.
+        assert!(build_provider_options("custom-openai", "code", None, None).is_null());
+        // A hosted provider is unchanged (only its reasoning models get the field).
+        assert!(build_provider_options("groq", "llama-3", Some(EffortLevel::Low), None).is_null());
     }
 
     #[test]
