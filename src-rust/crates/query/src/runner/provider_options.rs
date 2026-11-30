@@ -307,9 +307,32 @@ pub(crate) fn build_provider_options(
         );
     }
 
+    // A self-hosted OpenAI-compatible server (llama.cpp, vLLM, LM Studio,
+    // Ollama, a `custom-*` endpoint): the chosen effort travels as
+    // `reasoning_effort`, which such servers read for reasoning models (Qwen 3,
+    // gpt-oss…) and otherwise ignore. Without it, the model thinks at its
+    // template's default — often the highest level — whatever the user chose.
+    if is_self_hosted_provider(provider_id) && !options.contains_key("reasoningEffort") {
+        if let Some(level) = effort_level {
+            options.insert(
+                "reasoningEffort".to_string(),
+                serde_json::json!(reasoning_effort_for_level(level)),
+            );
+        }
+    }
+
     if options.is_empty() {
         Value::Null
     } else {
         Value::Object(options)
     }
+}
+
+/// Providers that point at a self-hosted OpenAI-compatible server.
+pub(crate) fn is_self_hosted_provider(provider_id: &str) -> bool {
+    provider_id.starts_with("custom")
+        || matches!(
+            provider_id,
+            "ollama" | "lmstudio" | "lm-studio" | "llamacpp" | "llama-cpp" | "vllm"
+        )
 }
