@@ -11,8 +11,9 @@ use serde_json::Value;
 use tracing::{debug, info, warn};
 
 use crate::connection::{Connection, Inbound};
+use crate::extensions::ClientExtensions;
 use crate::runtime::AgentRuntime;
-use crate::sessions::{SessionRegistry, SessionState};
+use crate::sessions::{valid_session_id, SessionRegistry, SessionState};
 
 /// The ACP agent: owns the connection, the per-directory runtimes, and the
 /// session registry.
@@ -102,14 +103,27 @@ impl AgentServer {
                 serde_json::to_value(result).map_err(|_| acp::Error::internal_error())
             }
             "session/load" => {
-                // v1: not supported. Capability is advertised as false in
-                // initialize so a well-behaved client never calls this.
-                Err(acp::Error::method_not_found())
+                let req: acp::LoadSessionRequest = parse_params(params)?;
+                let result = self.on_load_session(req).await?;
+                serde_json::to_value(result).map_err(|_| acp::Error::internal_error())
             }
             "session/prompt" => {
                 let req: acp::PromptRequest = parse_params(params)?;
                 let result = self.on_prompt(req).await?;
                 serde_json::to_value(result).map_err(|_| acp::Error::internal_error())
+            }
+            crate::extensions::QUEUE_MESSAGE => {
+                let req: QueueMessage = parse_params(params)?;
+                let session = self.session_for(&req.session_id)?;
+                Ok(match session.queue_message(req.text) {
+                    Some(id) => serde_json::json!({ "queued": true, "id": id }),
+                    None => serde_json::json!({ "queued": false }),
+                })
+            }
+            crate::extensions::UNQUEUE_MESSAGE => {
+                let req: UnqueueMessage = parse_params(params)?;
+                let session = self.session_for(&req.session_id)?;
+                Ok(serde_json::json!({ "removed": session.unqueue_message(req.id) }))
             }
             other => {
                 warn!(method = other, "ACP: method not found");
@@ -163,11 +177,19 @@ impl AgentServer {
         let mut response = acp::InitializeResponse::new(acp::ProtocolVersion::V1)
             .agent_capabilities(
                 acp::AgentCapabilities::new()
-                    .load_session(false)
+                    // Sessions are saved in ~/.claurst/sessions like the
+                    // CLI's, and `session/load` replays them.
+                    .load_session(true)
                     // Images pass through when the session's provider accepts
                     // them and are replaced by a short note otherwise.
                     .prompt_capabilities(acp::PromptCapabilities::new().image(true))
-                    .mcp_capabilities(acp::McpCapabilities::new()),
+                    .mcp_capabilities(acp::McpCapabilities::new())
+                    // Input can be queued into a running prompt (extensions.rs).
+                    .meta(
+                        serde_json::json!({ "claurst": { "queueMessages": true, "sessionModel": true, "sessionAgents": true } })
+                            .as_object()
+                            .cloned(),
+                    ),
             );
         response = response.agent_info(Some(agent_info));
         Ok(response)
@@ -181,8 +203,114 @@ impl AgentServer {
             return Err(acp::Error::invalid_params()
                 .data(Some(serde_json::json!({ "reason": "cwd must be absolute" }))));
         }
+        let options = crate::options::SessionOptions::from_meta(req.meta.as_ref()).map_err(|reason| {
+            acp::Error::invalid_params().data(Some(serde_json::json!({ "reason": reason })))
+        })?;
         let runtime = self.runtime_for(&req.cwd).await?;
+        options.check_agent(&runtime.config).map_err(|reason| {
+            acp::Error::invalid_params().data(Some(serde_json::json!({ "reason": reason })))
+        })?;
         let session_id = acp::SessionId::new(format!("acp-{}", uuid::Uuid::new_v4()));
+        let permission_manager = self.permission_manager_for(&runtime, &req.cwd, &options);
+        let state = SessionState::new(session_id.clone(), runtime, permission_manager);
+        *state.append_system_prompt.lock() =
+            crate::extensions::session_system_prompt(req.meta.as_ref());
+        *state.options.lock() = options;
+        info!(session_id = %session_id, cwd = %req.cwd.display(), "ACP: new session");
+
+        // v1: ignore req.mcp_servers — agent uses settings.json MCP roster.
+        if !req.mcp_servers.is_empty() {
+            warn!(
+                count = req.mcp_servers.len(),
+                "ACP: session-specific MCP servers are not yet routed (v1) — using the configured servers for this directory"
+            );
+        }
+
+        self.sessions.insert(state);
+        Ok(acp::NewSessionResponse::new(session_id))
+    }
+
+    /// Reopen a session saved by this or an earlier process and replay its
+    /// history to the client.
+    async fn on_load_session(
+        self: &Arc<Self>,
+        req: acp::LoadSessionRequest,
+    ) -> Result<acp::LoadSessionResponse, acp::Error> {
+        if !req.cwd.is_absolute() {
+            return Err(acp::Error::invalid_params()
+                .data(Some(serde_json::json!({ "reason": "cwd must be absolute" }))));
+        }
+        let id = req.session_id.0.to_string();
+        if !valid_session_id(&id) {
+            return Err(acp::Error::invalid_params()
+                .data(Some(serde_json::json!({ "reason": "invalid session id" }))));
+        }
+        let options = crate::options::SessionOptions::from_meta(req.meta.as_ref()).map_err(|reason| {
+            acp::Error::invalid_params().data(Some(serde_json::json!({ "reason": reason })))
+        })?;
+
+        let state = match self.sessions.get(&req.session_id) {
+            Some(state) => {
+                if state.is_busy() {
+                    return Err(acp::Error::new(
+                        i32::from(acp::ErrorCode::InvalidRequest),
+                        format!("Session {id} has a prompt running"),
+                    ));
+                }
+                state
+            }
+            None => {
+                let loaded = claurst_core::session_journal::load(
+                    &claurst_core::history::sessions_dir(),
+                    &id,
+                )
+                .map_err(|e| {
+                    acp::Error::resource_not_found(Some(id.clone()))
+                        .data(Some(serde_json::json!({ "reason": e.to_string() })))
+                })?;
+                let mut record = loaded.session;
+                record.working_dir = Some(req.cwd.display().to_string());
+                let runtime = self.runtime_for(&req.cwd).await?;
+                options.check_agent(&runtime.config).map_err(|reason| {
+                    acp::Error::invalid_params().data(Some(serde_json::json!({ "reason": reason })))
+                })?;
+                let permission_manager = self.permission_manager_for(&runtime, &req.cwd, &options);
+                let state = SessionState::from_record(
+                    req.session_id.clone(),
+                    runtime,
+                    permission_manager,
+                    record,
+                );
+                // Take the session's lock now, so a session still open in
+                // another claurst process is refused instead of losing the
+                // turns saved here.
+                state.journal.acquire().map_err(|e| {
+                    acp::Error::new(i32::from(acp::ErrorCode::InvalidRequest), e.to_string())
+                })?;
+                self.sessions.insert(state.clone());
+                info!(session_id = %id, cwd = %req.cwd.display(), "ACP: session loaded");
+                state
+            }
+        };
+        // The client restates its instructions on every load; none clears them.
+        *state.append_system_prompt.lock() =
+            crate::extensions::session_system_prompt(req.meta.as_ref());
+        *state.options.lock() = options;
+
+        let messages = state.messages.lock().clone();
+        crate::replay::replay(&self.connection, &state.session_id, &messages).await;
+        Ok(acp::LoadSessionResponse::new())
+    }
+
+    /// Permission rules for a session in `cwd`: the global rules (re-read so
+    /// approvals saved by earlier sessions apply), the project's approvals,
+    /// and the runtime's allow/deny lists.
+    fn permission_manager_for(
+        &self,
+        runtime: &AgentRuntime,
+        cwd: &std::path::Path,
+        options: &crate::options::SessionOptions,
+    ) -> PermissionManager {
         // Read the global rules fresh so approvals saved by earlier sessions
         // apply here too.
         let mode = runtime.config.permission_mode.clone();
@@ -197,23 +325,23 @@ impl AgentServer {
         let mut permission_manager = permission_manager.with_project_store(
             claurst_core::permissions::project_approvals_path(
                 &Settings::config_dir(),
-                &claurst_core::permissions::approvals_project_root(&req.cwd),
+                &claurst_core::permissions::approvals_project_root(cwd),
             ),
         );
-        permission_manager.sync_config(&runtime.config);
-        let state = SessionState::new(session_id.clone(), runtime, permission_manager);
-        info!(session_id = %session_id, cwd = %req.cwd.display(), "ACP: new session");
+        // The session's own allow/deny rules come on top of the configured ones.
+        let mut config = runtime.config.clone();
+        options.apply_config(&mut config);
+        permission_manager.sync_config(&config);
+        permission_manager
+    }
 
-        // v1: ignore req.mcp_servers — agent uses settings.json MCP roster.
-        if !req.mcp_servers.is_empty() {
-            warn!(
-                count = req.mcp_servers.len(),
-                "ACP: session-specific MCP servers are not yet routed (v1) — using the configured servers for this directory"
-            );
-        }
-
-        self.sessions.insert(state);
-        Ok(acp::NewSessionResponse::new(session_id))
+    fn session_for(&self, id: &acp::SessionId) -> Result<Arc<SessionState>, acp::Error> {
+        self.sessions.get(id).ok_or_else(|| {
+            acp::Error::invalid_params().data(Some(serde_json::json!({
+                "reason": "unknown session",
+                "sessionId": id,
+            })))
+        })
     }
 
     async fn on_prompt(
@@ -229,8 +357,23 @@ impl AgentServer {
                 }))));
             }
         };
-        crate::prompt::handle(self.connection.clone(), session, req).await
+        let ext = ClientExtensions::from_capabilities(&self.client_capabilities.read());
+        crate::prompt::handle(self.connection.clone(), session, req, ext).await
     }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct QueueMessage {
+    session_id: acp::SessionId,
+    text: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UnqueueMessage {
+    session_id: acp::SessionId,
+    id: u64,
 }
 
 fn parse_params<T: serde::de::DeserializeOwned>(params: Option<Value>) -> Result<T, acp::Error> {

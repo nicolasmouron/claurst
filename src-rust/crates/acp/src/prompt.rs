@@ -7,15 +7,20 @@ use std::sync::Arc;
 
 use agent_client_protocol_schema as acp;
 use claurst_api::streaming::{AnthropicStreamEvent, ContentDelta};
+use claurst_core::history::CompactionRecord;
 use claurst_core::permissions::ManagedInteractivePermissionHandler;
-use claurst_core::types::{ContentBlock, ImageSource, Message};
+use claurst_core::types::{ContentBlock, ImageSource, Message, Role, UsageInfo};
+use claurst_core::CostTracker;
 use claurst_query::{QueryEvent, QueryOutcome};
 use claurst_tools::ToolContext;
+use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
 
 use crate::connection::Connection;
+use crate::extensions::{self, ClientExtensions};
+use crate::runtime::AgentRuntime;
 use crate::sessions::SessionState;
 
 /// Handle one `session/prompt` JSON-RPC call.
@@ -29,11 +34,31 @@ pub async fn handle(
     connection: Arc<Connection>,
     session: Arc<SessionState>,
     params: acp::PromptRequest,
+    ext: ClientExtensions,
 ) -> Result<acp::PromptResponse, acp::Error> {
     let runtime = &session.runtime;
+    // The session's options on top of the runtime settings (its provider and
+    // model, tool rules, extra directories, snapshots, query-loop limits).
+    let options = session.options.lock().clone();
+    let mut config = runtime.config.clone();
+    options.apply_config(&mut config);
+    let mut query_config = runtime.query_config.clone();
+    options.apply_query_with_agent(&mut query_config, &config);
+    // A named agent with restricted access only gets the tools it may use.
+    let agent_tools = query_config
+        .agent_definition
+        .as_ref()
+        .and_then(|agent| crate::options::tools_for_access(runtime.tools.as_slice(), &agent.access));
+    let tools = agent_tools.as_deref().unwrap_or(runtime.tools.as_slice());
+    let context_size = context_window(runtime, &config, &query_config.model);
+    let supports_images = if options.provider.is_some() {
+        crate::runtime::provider_accepts_images(&config, &runtime.provider_registry)
+    } else {
+        runtime.supports_images
+    };
     // Convert prompt content blocks → a single user message in Claurst's
     // internal format.
-    let Some(message) = user_message(params.prompt, runtime.supports_images) else {
+    let Some(message) = user_message(params.prompt, supports_images) else {
         return Err(acp::Error::invalid_params()
             .data(Some(serde_json::json!({ "reason": "prompt has no text or image content" }))));
     };
@@ -62,7 +87,7 @@ pub async fn handle(
     );
     let tool_ctx = ToolContext {
         working_dir: session.cwd.clone(),
-        permission_mode: runtime.config.permission_mode.clone(),
+        permission_mode: config.permission_mode.clone(),
         permission_handler,
         cost_tracker: runtime.cost_tracker.clone(),
         session_id: session.session_id.0.to_string(),
@@ -70,7 +95,7 @@ pub async fn handle(
         current_turn: session.current_turn.clone(),
         non_interactive: false, // ACP routes permissions via the bridge
         mcp_manager: runtime.mcp_manager.clone(),
-        config: runtime.config.clone(),
+        config,
         managed_agent_config: runtime.config.managed_agents.clone(),
         completion_notifier: None,
         pending_permissions: Some(session.pending_permissions.clone()),
@@ -95,38 +120,82 @@ pub async fn handle(
     );
 
     // Event channel + forwarder.
+    let cost_before = runtime.cost_tracker.total_cost_usd();
+    let report = TurnReport {
+        ext,
+        context_size,
+        cost_tracker: runtime.cost_tracker.clone(),
+        start: Counters::read(&runtime.cost_tracker),
+        cost_before,
+        session_cost_before: session.total_cost(),
+    };
     let (ev_tx, ev_rx) = mpsc::unbounded_channel::<QueryEvent>();
     let forwarder = tokio::spawn(forward_events(
         connection.clone(),
         session.session_id.clone(),
         ev_rx,
+        report,
     ));
 
-    // Run the query loop.
-    let outcome = claurst_query::run_query_loop(
-        runtime.api_client.as_ref(),
-        &mut messages,
-        runtime.tools.as_slice(),
-        &tool_ctx,
-        &runtime.query_config,
-        runtime.cost_tracker.clone(),
-        Some(ev_tx),
-        cancel,
-        None,
-    )
-    .await;
+    // The query loop journals every step of the turn, so a crash loses at
+    // most the step in flight and `session/load` finds the rest.
+    query_config.session_journal = Some(session.journal.clone());
+    // Messages the client queues during the turn (`_claurst/queue_message`)
+    // join the conversation before the next model request.
+    query_config.command_queue = Some(turn.queue.clone());
+    if let Some(extra) = session.append_system_prompt.lock().clone() {
+        query_config.append_system_prompt = Some(match query_config.append_system_prompt.take() {
+            Some(base) if !base.trim().is_empty() => format!("{base}{sep}{extra}", sep = "\n\n"),
+            _ => extra,
+        });
+    }
+
+    // Run the query loop. Input queued during the final step, after the
+    // loop's last drain, is answered in the same turn by running it again.
+    let outcome = loop {
+        let outcome = claurst_query::run_query_loop(
+            runtime.api_client.as_ref(),
+            &mut messages,
+            tools,
+            &tool_ctx,
+            &query_config,
+            runtime.cost_tracker.clone(),
+            Some(ev_tx.clone()),
+            cancel.clone(),
+            None,
+        )
+        .await;
+        let ended = matches!(outcome, QueryOutcome::EndTurn { .. });
+        if ended && !cancel.is_cancelled() && !turn.queue.is_empty() {
+            continue;
+        }
+        break outcome;
+    };
+    drop(ev_tx);
+    // Anything still queued (cancelled or failed turn) goes back to the client.
+    let undelivered = turn.finish();
 
     // Tear down forwarder + drainer.
     drainer_cancel.cancel();
     let _ = drainer.await;
-    // Forwarder finishes when ev_tx is dropped at end of run_query_loop.
-    let _ = forwarder.await;
+    // Forwarder finishes once every ev_tx clone is dropped.
+    let mut stats = forwarder.await.unwrap_or_default();
 
-    // Persist the updated transcript.
-    {
-        let mut guard = session.messages.lock();
-        *guard = messages;
+    // Persist the updated transcript, in memory and on disk.
+    let turn_cost = (runtime.cost_tracker.total_cost_usd() - cost_before).max(0.0);
+    let compactions = std::mem::take(&mut stats.compactions);
+    if let Err(e) = session.checkpoint(&messages, compactions, turn_cost, stats.usage.total()) {
+        warn!(error = %e, session_id = %session.session_id, "ACP: could not save the session");
+        if ext.session_events {
+            send_session_event(
+                &connection,
+                &session.session_id,
+                json!({ "type": "save_failed", "message": e.to_string() }),
+            )
+            .await;
+        }
     }
+    *session.messages.lock() = messages;
 
     let stop_reason = match outcome {
         QueryOutcome::EndTurn { .. } => acp::StopReason::EndTurn,
@@ -143,7 +212,89 @@ pub async fn handle(
         }
     };
 
-    Ok(acp::PromptResponse::new(stop_reason))
+    let usage = acp::Usage::new(
+        stats.usage.total(),
+        stats.usage.input_tokens,
+        stats.usage.output_tokens,
+    )
+    .cached_read_tokens(stats.usage.cache_read_input_tokens)
+    .cached_write_tokens(stats.usage.cache_creation_input_tokens);
+    let meta = json!({
+        "claurst": {
+            "costUsd": turn_cost,
+            "contextUsed": stats.last.as_ref().map(UsageInfo::total),
+            "contextSize": context_size,
+            "undeliveredMessages": undelivered,
+        }
+    });
+    Ok(acp::PromptResponse::new(stop_reason)
+        .usage(usage)
+        .meta(meta.as_object().cloned()))
+}
+
+/// Context window of the session's model, as the query loop measures it.
+fn context_window(runtime: &AgentRuntime, config: &claurst_core::config::Config, model: &str) -> u64 {
+    claurst_query::compact::resolve_context_window(
+        runtime.query_config.model_registry.as_deref(),
+        config.selected_provider_id(),
+        model,
+    )
+}
+
+/// What the event forwarder needs to report usage while the turn runs.
+struct TurnReport {
+    ext: ClientExtensions,
+    context_size: u64,
+    cost_tracker: Arc<CostTracker>,
+    /// Tracker counters when the turn started.
+    start: Counters,
+    cost_before: f64,
+    session_cost_before: f64,
+}
+
+/// What a turn used, gathered from the query loop's events.
+#[derive(Default)]
+struct TurnStats {
+    /// Every model request of the turn, sub-agents included.
+    usage: UsageInfo,
+    /// The last request: its prompt plus output is the context now in use.
+    last: Option<UsageInfo>,
+    compactions: Vec<CompactionRecord>,
+}
+
+/// Token counters of a [`CostTracker`]. Every model request adds to them, on
+/// every provider path, so the difference between two readings is what the
+/// requests in between used. (`TurnComplete` is not emitted after a
+/// tool-use response on every path, so it cannot be used for this.) The
+/// tracker is shared by the sessions of one directory: a turn running there
+/// at the same time would be counted too.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Counters {
+    input: u64,
+    output: u64,
+    cache_write: u64,
+    cache_read: u64,
+}
+
+impl Counters {
+    fn read(tracker: &CostTracker) -> Self {
+        Self {
+            input: tracker.input_tokens(),
+            output: tracker.output_tokens(),
+            cache_write: tracker.cache_creation_tokens(),
+            cache_read: tracker.cache_read_tokens(),
+        }
+    }
+
+    /// Usage between `earlier` and this reading.
+    fn since(self, earlier: Self) -> UsageInfo {
+        UsageInfo {
+            input_tokens: self.input.saturating_sub(earlier.input),
+            output_tokens: self.output.saturating_sub(earlier.output),
+            cache_creation_input_tokens: self.cache_write.saturating_sub(earlier.cache_write),
+            cache_read_input_tokens: self.cache_read.saturating_sub(earlier.cache_read),
+        }
+    }
 }
 
 /// Convert prompt content blocks into one user message. Text, resource links
@@ -214,16 +365,25 @@ fn user_message(blocks: Vec<acp::ContentBlock>, supports_images: bool) -> Option
     Some(Message::user_blocks(images))
 }
 
-/// Pump QueryEvents → `session/update` SessionNotifications.
+/// Pump QueryEvents → `session/update` SessionNotifications, plus the
+/// extensions the client opted into. Returns what the turn used.
 async fn forward_events(
     connection: Arc<Connection>,
     session_id: acp::SessionId,
     mut rx: mpsc::UnboundedReceiver<QueryEvent>,
-) {
+    report: TurnReport,
+) -> TurnStats {
     // Track tool calls so ToolEnd updates carry the right title and kind.
     let mut active_tools: HashMap<String, ToolMeta> = HashMap::new();
+    let mut stats = TurnStats::default();
+    let mut mark = report.start;
 
     while let Some(event) = rx.recv().await {
+        if report.ext.session_events {
+            if let Some(payload) = extensions::session_event(&event) {
+                send_session_event(&connection, &session_id, payload).await;
+            }
+        }
         match event {
             QueryEvent::Stream(AnthropicStreamEvent::ContentBlockDelta { delta, .. }) => {
                 match delta {
@@ -307,8 +467,42 @@ async fn forward_events(
                 send_text_chunk(&connection, &session_id, &format!("\n[error: {}]", msg), false)
                     .await;
             }
+            // A model response is final: what it used is on the tracker.
+            QueryEvent::MessageCommitted(message) if message.role == Role::Assistant => {
+                let now = Counters::read(&report.cost_tracker);
+                let request = now.since(mark);
+                mark = now;
+                let used = request.total();
+                stats.last = Some(request);
+                if report.ext.usage_updates {
+                    let spent = (report.cost_tracker.total_cost_usd() - report.cost_before).max(0.0);
+                    let update = acp::UsageUpdate::new(used, report.context_size)
+                        .cost(acp::Cost::new(report.session_cost_before + spent, "USD"));
+                    send_session_update(
+                        &connection,
+                        &session_id,
+                        acp::SessionUpdate::UsageUpdate(update),
+                    )
+                    .await;
+                }
+            }
+            QueryEvent::Compacted(record) => stats.compactions.push(record),
             _ => {}
         }
+    }
+    stats.usage = Counters::read(&report.cost_tracker).since(report.start);
+    stats
+}
+
+/// Send a `_claurst/session_event` extension notification.
+async fn send_session_event(
+    connection: &Arc<Connection>,
+    session_id: &acp::SessionId,
+    event: Value,
+) {
+    let params = json!({ "sessionId": session_id, "event": event });
+    if let Err(e) = connection.send_notification(extensions::SESSION_EVENT, params).await {
+        warn!(?e, "ACP: failed to send a session event");
     }
 }
 
@@ -334,7 +528,7 @@ async fn send_text_chunk(
     send_session_update(connection, session_id, update).await;
 }
 
-async fn send_session_update(
+pub(crate) async fn send_session_update(
     connection: &Arc<Connection>,
     session_id: &acp::SessionId,
     update: acp::SessionUpdate,
@@ -347,7 +541,7 @@ async fn send_session_update(
     }
 }
 
-fn classify_tool_kind(tool_name: &str) -> acp::ToolKind {
+pub(crate) fn classify_tool_kind(tool_name: &str) -> acp::ToolKind {
     match tool_name {
         "Read" | "FileRead" => acp::ToolKind::Read,
         "Edit" | "FileEdit" | "Write" | "FileWrite" | "BatchEdit" | "ApplyPatch" => {
@@ -365,7 +559,7 @@ fn classify_tool_kind(tool_name: &str) -> acp::ToolKind {
 
 /// Compose a short, human-readable title for a tool call. Falls back to the
 /// tool's bare name if no descriptive field is present.
-fn tool_title(tool_name: &str, raw_input: Option<&serde_json::Value>) -> String {
+pub(crate) fn tool_title(tool_name: &str, raw_input: Option<&serde_json::Value>) -> String {
     if let Some(input) = raw_input {
         // Prefer path-like fields for file tools.
         for key in &["file_path", "path", "filename", "url", "pattern", "command"] {
