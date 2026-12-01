@@ -1555,6 +1555,9 @@ pub async fn run_query_loop(
                             let _ = tx.send(QueryEvent::MessageCommitted(assistant_msg.clone()));
                         }
                         let mut tool_results = Vec::new();
+                        // Set once the user stops the turn: the calls left are
+                        // answered as cancelled without running.
+                        let mut cancelled = false;
                         // Reject cascade (#445): once the user denies a call,
                         // the rest of this turn's calls are not run.
                         let batch_ctx = ToolContext {
@@ -1577,8 +1580,18 @@ pub async fn run_query_loop(
                                 invalid_tool_input_result(&tool_name, err)
                             } else if batch_ctx.batch_rejection.is_rejected() {
                                 ToolResult::error(claurst_tools::BATCH_REJECTED_MSG)
+                            } else if cancelled {
+                                ToolResult::error(TOOL_CANCELLED_MSG)
                             } else {
-                                run_tool_with_hooks(&tool_name, tool_input.clone(), tools, &batch_ctx).await
+                                // Raced against the cancel token (#218), as the
+                                // Anthropic path does: a stop no longer waits for
+                                // a long command (a GUI program that never exits
+                                // held a stop for the command's whole timeout).
+                                let run = run_tool_with_hooks(&tool_name, tool_input.clone(), tools, &batch_ctx);
+                                let (mut results, was_cancelled) =
+                                    run_tool_batch(vec![run], &tool_ctx.cancel_token).await;
+                                cancelled |= was_cancelled;
+                                results.pop().unwrap_or_else(|| ToolResult::error(TOOL_CANCELLED_MSG))
                             };
                             // A re-read of lines the history already shows comes back as a marker.
                             let mut result = result;
@@ -1619,6 +1632,9 @@ pub async fn run_query_loop(
                         }
                         messages.push(results_msg);
                         persist_step(config, messages);
+                        if cancelled {
+                            return QueryOutcome::Cancelled;
+                        }
                         continue; // loop for next turn
                     }
 

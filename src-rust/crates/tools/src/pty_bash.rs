@@ -1012,7 +1012,7 @@ impl Tool for PtyBashTool {
                     instead; to search or read files, prefer Grep, Glob and Read. Large output is cut to its \
                     first and last lines and the full output is saved to a file named in a trailing \
                     `Full output: <path>` line; read that file with offset/limit. Run unrelated commands as \
-                    separate calls. Use for builds, tests, git and other programs.";
+                    separate calls. A graphical program (an editor, 3ds Max, a game) does not return                     until its window is closed: start it with run_in_background, or the call waits for its                     whole timeout. Use for builds, tests, git and other programs.";
         }
         "Executes a given bash command in a real terminal (PTY) and returns its output. \
          The working directory and exported variables persist between commands. Pagers are \
