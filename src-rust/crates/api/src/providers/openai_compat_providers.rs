@@ -149,6 +149,19 @@ pub fn custom_openai_with_url(base_url: impl Into<String>) -> OpenAiCompatProvid
         base_url.into(),
     )
     .with_api_key(key)
+    .with_quirks(reasoning_roundtrip_quirks())
+}
+
+/// Serveurs OpenAI-compatibles auto-hébergés (llama.cpp, vLLM, routeur) : la réflexion arrive dans
+/// `reasoning_content` et doit être **renvoyée** aux tours suivants. Sans cela le modèle ne voit que
+/// des étapes sans réflexion et cesse de réfléchir après le premier appel d'outil (mesuré : 1 étape
+/// sur 34 avec réflexion, contre 17 sur 17 une fois renvoyée).
+pub fn reasoning_roundtrip_quirks() -> ProviderQuirks {
+    ProviderQuirks {
+        reasoning_field: Some("reasoning_content".to_string()),
+        requires_reasoning_roundtrip: true,
+        ..Default::default()
+    }
 }
 
 /// Custom OpenAI-compatible provider supplied by the user.

@@ -344,7 +344,7 @@ impl OpenAiCompatProvider {
 
         // Collect reasoning texts from assistant messages that have both
         // Thinking blocks and ToolUse blocks, preserving order.
-        let reasoning_texts: Vec<String> = original_messages
+        let reasoning_texts: Vec<Option<String>> = original_messages
             .iter()
             .filter_map(|msg| {
                 if msg.role != Role::Assistant {
@@ -367,15 +367,13 @@ impl OpenAiCompatProvider {
                         _ => None,
                     })
                     .collect();
-                if thinking.is_empty() {
-                    None
-                } else {
-                    Some(thinking.join(""))
-                }
+                // Un tour d'outil sans réflexion garde sa place (None) : sinon les
+                // réflexions suivantes se décaleraient sur le mauvais message.
+                Some(if thinking.is_empty() { None } else { Some(thinking.join("")) })
             })
             .collect();
 
-        if reasoning_texts.is_empty() {
+        if reasoning_texts.iter().all(|t| t.is_none()) {
             return;
         }
 
@@ -383,9 +381,6 @@ impl OpenAiCompatProvider {
         // tool_calls, add the reasoning field from the collected texts.
         let mut reasoning_idx = 0;
         for msg in json_messages.iter_mut() {
-            if reasoning_idx >= reasoning_texts.len() {
-                break;
-            }
             let is_assistant =
                 msg.get("role").and_then(|r| r.as_str()) == Some("assistant");
             let has_tool_calls = msg
@@ -394,11 +389,10 @@ impl OpenAiCompatProvider {
                 .map(|a| !a.is_empty())
                 .unwrap_or(false);
             if is_assistant && has_tool_calls {
-                if let Some(obj) = msg.as_object_mut() {
-                    obj.insert(
-                        field.to_string(),
-                        Value::String(reasoning_texts[reasoning_idx].clone()),
-                    );
+                if let Some(Some(text)) = reasoning_texts.get(reasoning_idx) {
+                    if let Some(obj) = msg.as_object_mut() {
+                        obj.insert(field.to_string(), Value::String(text.clone()));
+                    }
                 }
                 reasoning_idx += 1;
             }
@@ -1193,6 +1187,24 @@ impl LlmProvider for OpenAiCompatProvider {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn reasoning_stays_on_its_own_tool_turn() {
+        use claurst_core::types::{ContentBlock, Message};
+        let tu = |id: &str| ContentBlock::ToolUse { id: id.into(), name: "Bash".into(), input: json!({}), thought_signature: None };
+        let originals = vec![
+            Message::assistant_blocks(vec![tu("a")]),
+            Message::assistant_blocks(vec![ContentBlock::Thinking { thinking: "plan B".into(), signature: String::new() }, tu("b")]),
+        ];
+        let mut json_messages = vec![
+            json!({"role": "assistant", "tool_calls": [{"id": "a"}]}),
+            json!({"role": "tool", "tool_call_id": "a", "content": "ok"}),
+            json!({"role": "assistant", "tool_calls": [{"id": "b"}]}),
+        ];
+        OpenAiCompatProvider::inject_reasoning_for_tool_turns(&mut json_messages, &originals, "reasoning_content");
+        assert!(json_messages[0].get("reasoning_content").is_none(), "le tour sans réflexion n en reçoit pas");
+        assert_eq!(json_messages[2]["reasoning_content"], json!("plan B"));
+    }
 
     #[test]
     fn mistral_tool_ids_match_opencode_style() {
