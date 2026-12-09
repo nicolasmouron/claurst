@@ -315,7 +315,8 @@ fn user_compat_provider(
     }
     let base = api_base.filter(|base| !base.trim().is_empty())?;
     let provider = crate::providers::OpenAiCompatProvider::new(provider_id, provider_id, base)
-        .with_api_key(api_key.unwrap_or_default());
+        .with_api_key(api_key.unwrap_or_default())
+        .with_quirks(crate::providers::openai_compat_providers::reasoning_roundtrip_quirks());
     Some(Arc::new(provider))
 }
 
