@@ -573,7 +573,8 @@ fn build_platform_section(platform: PromptPlatform, enabled: Option<&[String]>) 
         PromptPlatform::Windows => {
             "The user is on Windows. The Bash tool runs commands through cmd.exe, not a \
              Unix shell: use Windows syntax (`dir` not `ls`, `type` not `cat`, `NUL` not \
-             `/dev/null`, backslashes in native paths)."
+             `/dev/null`, backslashes in native paths). Prefer the dedicated Read, Glob and Grep tools \
+             over `dir`, `type` and `findstr`: they work the same everywhere and do not fail on quoting."
         }
     };
     let powershell = platform == PromptPlatform::Windows
