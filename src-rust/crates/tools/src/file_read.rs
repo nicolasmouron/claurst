@@ -42,7 +42,9 @@ impl Tool for FileReadTool {
          lines and about 50 KB per call; lines longer than 2000 bytes are cut. When more \
          remains, a trailer gives the offset to continue from: keep calling Read \
          with that offset until the file is fully read, rather than using cat or \
-         sed. Images and PDFs are not decoded: the tool only confirms the file \
+         sed. In a large file, find the place first with Grep (path set to the \
+         file shows the numbered matching lines), then read around it with offset \
+         and limit instead of reading the whole file again. Images and PDFs are not decoded: the tool only confirms the file \
          exists and you do not see its content. Binary files are rejected."
     }
 
@@ -252,7 +254,7 @@ async fn read_page(file: tokio::fs::File, start: usize, limit: usize) -> Result<
         }
         let text = std::str::from_utf8(raw).map_err(|_| PageError::Binary)?;
         let line = cut_line(text).into_owned();
-        if !page.lines.is_empty() && page.bytes + line.len() > MAX_OUTPUT_BYTES {
+        if !page.lines.is_empty() && page.bytes + line.len() > MAX_OUTPUT_BYTES.min(claurst_core::truncate::output_window_bytes()) {
             full = true;
             continue;
         }

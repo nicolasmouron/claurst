@@ -351,7 +351,14 @@ async fn main() -> anyhow::Result<()> {
 
     // Fast-path: `claude acp` — start the Agent Client Protocol stdio server.
     if raw_args.get(1).map(|s| s.as_str()) == Some("acp") {
-        return claurst_acp::run_acp_server().await;
+        let result = claurst_acp::run_acp_server().await;
+        // The client closed stdin: exit now. Returning would drop the runtime,
+        // which waits for blocking tasks and abandoned turns, so the agent
+        // outlived its client (and kept its executable locked).
+        if let Err(e) = &result {
+            eprintln!("claurst acp: {e:#}");
+        }
+        std::process::exit(if result.is_ok() { 0 } else { 1 });
     }
 
     // Fast-path: `claurst models [provider] [--refresh] [--verbose] [--json]`

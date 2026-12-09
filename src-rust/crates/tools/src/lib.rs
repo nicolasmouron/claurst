@@ -31,6 +31,7 @@ pub mod apply_patch;
 pub mod batch_edit;
 pub mod file_edit;
 pub mod line_endings;
+pub(crate) mod edit_snippet;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub mod file_read;

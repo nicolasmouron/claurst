@@ -47,8 +47,13 @@ pub use connection::Connection;
 pub use runtime::AgentRuntime;
 pub use server::AgentServer;
 
+/// How long requests still in progress may run once the client has closed
+/// stdin, before the server returns without them.
+const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// Run the ACP server on the current process' stdin / stdout. Returns when
-/// stdin reaches EOF.
+/// stdin reaches EOF, after at most [`SHUTDOWN_GRACE`] for the requests still
+/// in progress; the caller should then exit the process.
 pub async fn run_acp_server() -> anyhow::Result<()> {
     // We must NEVER write to stdout outside the protocol — every byte on
     // stdout is parsed by the client as JSON-RPC. Force logs to stderr.
@@ -74,8 +79,14 @@ pub async fn run_acp_server() -> anyhow::Result<()> {
         while let Some(msg) = rx.recv().await {
             tasks.push(server.dispatch(msg));
         }
-        for handle in tasks {
-            let _ = handle.await;
+        // The client is gone: give the handlers a moment to write their last
+        // responses, but do not wait for a turn in progress (it can run for
+        // hours, or wait forever on a permission nobody will answer) — the
+        // process would outlive its client, keep its executable locked and
+        // keep working for no one.
+        let finish = futures::future::join_all(tasks);
+        if tokio::time::timeout(SHUTDOWN_GRACE, finish).await.is_err() {
+            info!("ACP: client gone, abandoning requests still in progress");
         }
     };
 

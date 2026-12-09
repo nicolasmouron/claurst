@@ -389,6 +389,7 @@ impl Tool for AgentTool {
             // A sub-agent's history is not the parent session's.
             session_journal: None,
             is_subagent: true,
+            warm_only: false,
             // Filled by `run_query_loop` from the sub-agent's tool context.
             sandbox_state: None,
         };

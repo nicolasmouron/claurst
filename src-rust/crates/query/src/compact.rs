@@ -930,6 +930,11 @@ const TRANSCRIPT_TOOL_RESULT_CHARS: usize = 2_000;
 /// verbatim into the summary message.
 const RECENT_USER_TURNS: usize = 3;
 
+/// Images the user attached in the summarised portion that survive a compaction (the most recent ones).
+const RECENT_USER_IMAGES: usize = 3;
+/// An image whose base64 data is longer than this is not carried over.
+const RECENT_USER_IMAGE_MAX_BYTES: usize = 4_000_000;
+
 /// Byte budget for those verbatim user turns; a turn that would exceed it is
 /// left to the summary.
 const RECENT_USER_TURNS_MAX_CHARS: usize = 16_000;
@@ -1147,6 +1152,7 @@ fn recent_user_turns(head: &[Message]) -> Vec<String> {
 /// compaction can detect it (via extract_previous_summary) and fold it forward
 /// in UPDATE mode.
 fn summary_message(mut body: String, head: &[Message]) -> Message {
+    let images = recent_user_images(head);
     let recent = recent_user_turns(head);
     if !recent.is_empty() {
         body.push_str(
@@ -1158,9 +1164,48 @@ fn summary_message(mut body: String, head: &[Message]) -> Message {
         }
         body.push_str("\n</recent-user-messages>");
     }
-    let mut message = Message::user(body);
+    // A text summary cannot describe a mock-up or a screenshot the user sent as the model to follow:
+    // keep the pictures themselves, after the text.
+    let mut message = if images.is_empty() {
+        Message::user(body)
+    } else {
+        body.push_str(&format!(
+            "\n\n[The {} image(s) attached below are the ones the user sent in that portion, oldest first.]",
+            images.len()
+        ));
+        let mut blocks = vec![ContentBlock::Text { text: body }];
+        blocks.extend(images);
+        Message::user_blocks(blocks)
+    };
     message.uuid = Some(uuid::Uuid::new_v4().to_string());
     message
+}
+
+/// The images the user attached most recently in `head` (oldest first), at most [`RECENT_USER_IMAGES`].
+/// Images of tool results and of the assistant are not the user's and are skipped. A message that holds
+/// only an image (no text) counts: [`recent_user_turns`] ignores it.
+fn recent_user_images(head: &[Message]) -> Vec<ContentBlock> {
+    let mut found: Vec<ContentBlock> = Vec::new();
+    for msg in head.iter().rev() {
+        if found.len() >= RECENT_USER_IMAGES {
+            break;
+        }
+        if msg.role != Role::User || message_has_tool_result(msg) {
+            continue;
+        }
+        if let MessageContent::Blocks(blocks) = &msg.content {
+            for block in blocks.iter().rev() {
+                if let ContentBlock::Image { source } = block {
+                    let size = source.data.as_ref().map_or(0, |d| d.len());
+                    if size > 0 && size <= RECENT_USER_IMAGE_MAX_BYTES && found.len() < RECENT_USER_IMAGES {
+                        found.push(block.clone());
+                    }
+                }
+            }
+        }
+    }
+    found.reverse();
+    found
 }
 
 /// Notice for a head that was summarised into `summary`.
@@ -2309,6 +2354,40 @@ mod tests {
         let state = AutoCompactState::default();
         assert!(should_auto_compact_for_window(170_000, 200_000, 32_000, &state));
         assert!(!should_auto_compact_for_window(170_000, 200_000, 8_000, &state));
+    }
+
+    #[test]
+    fn summary_message_keeps_the_images_the_user_attached() {
+        let image = |data: &str| ContentBlock::Image {
+            source: claurst_core::types::ImageSource {
+                source_type: "base64".to_string(),
+                media_type: Some("image/png".to_string()),
+                data: Some(data.to_string()),
+                url: None,
+            },
+        };
+        // An image sent alone (no text), then a tool result carrying an image, then plain text.
+        let tool_image = Message::user_blocks(vec![ContentBlock::ToolResult {
+            tool_use_id: "t1".to_string(),
+            content: ToolResultContent::Text("shot".to_string()),
+            is_error: None,
+        }]);
+        let head = vec![
+            Message::user_blocks(vec![image("MOCKUP")]),
+            Message::assistant("ok"),
+            tool_image,
+            Message::user("then do it"),
+        ];
+        let summary = summary_message("SUMMARY".to_string(), &head);
+        let MessageContent::Blocks(blocks) = &summary.content else {
+            panic!("the summary must carry the image as a block");
+        };
+        assert!(matches!(&blocks[0], ContentBlock::Text { text } if text.contains("SUMMARY") && text.contains("1 image(s)")));
+        assert!(matches!(&blocks[1], ContentBlock::Image { source } if source.data.as_deref() == Some("MOCKUP")));
+        assert_eq!(blocks.len(), 2);
+        // Without any image the summary stays a plain text message.
+        let plain = summary_message("SUMMARY".to_string(), &[Message::user("hello")]);
+        assert!(matches!(plain.content, MessageContent::Text(_)));
     }
 
     // ---- (3) iterative UPDATE prompt (#231) --------------------------------

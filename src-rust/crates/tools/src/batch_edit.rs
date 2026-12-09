@@ -269,13 +269,23 @@ impl Tool for BatchEditTool {
         // Build success response
         // ----------------------------------------------------------------
 
-        let summary = format!(
+        let mut summary = format!(
             "BatchEdit applied {} edit{} across {} file{}.",
             edit_count,
             if edit_count != 1 { "s" } else { "" },
             file_count,
             if file_count != 1 { "s" } else { "" },
         );
+        // What each file now reads around its changes, so the model does not
+        // re-read them to see the result.
+        for (path_str, original, new_content) in &unique_writings {
+            if let Some(snippet) = crate::edit_snippet::changed_snippet(original, new_content) {
+                summary.push_str(&format!(
+                    "\n\n{} now reads (changed lines and a few around them, numbered as Read numbers them):\n{}",
+                    path_str, snippet
+                ));
+            }
+        }
 
         ToolResult::success(summary).with_metadata(json!({
             "edits_applied": edit_count,

@@ -204,6 +204,12 @@ pub struct QueryConfig {
     /// Sandbox line for the dynamic system prompt (#470). Always filled by
     /// `run_query_loop` from the tool context's sandbox settings.
     pub sandbox_state: Option<String>,
+    /// Cache warm-up: build and send this loop's first request exactly as a
+    /// real turn would (same system prompt, tools and history), then stop at
+    /// the first response without touching the conversation. A local server's
+    /// prefix cache (llama.cpp, vLLM) then already holds the system prompt and
+    /// tools when the user's first message arrives. Set by `_claurst/warm`.
+    pub warm_only: bool,
 }
 
 impl Default for QueryConfig {
@@ -243,6 +249,7 @@ impl Default for QueryConfig {
             session_journal: None,
             is_subagent: false,
             sandbox_state: None,
+            warm_only: false,
         }
     }
 }
@@ -1044,8 +1051,12 @@ pub async fn run_query_loop(
                     .map(|t| t as f32)
             })
             .or_else(|| {
+                // The effort's temperature (Low = 0) is tuned for Claude. Other
+                // models keep their server's default: Qwen and other open
+                // reasoning models degrade with greedy decoding (temperature 0)
+                // in thinking mode — longer, looping reasoning.
                 effective_effort_level
-                    .filter(|_| !thinking_is_adaptive)
+                    .filter(|_| !thinking_is_adaptive && effective_model.to_ascii_lowercase().contains("claude"))
                     .and_then(|el| el.temperature())
             });
         if let Some(t) = effective_temperature {
@@ -1544,6 +1555,9 @@ pub async fn run_query_loop(
                             let _ = tx.send(QueryEvent::MessageCommitted(assistant_msg.clone()));
                         }
                         let mut tool_results = Vec::new();
+                        // Set once the user stops the turn: the calls left are
+                        // answered as cancelled without running.
+                        let mut cancelled = false;
                         // Reject cascade (#445): once the user denies a call,
                         // the rest of this turn's calls are not run.
                         let batch_ctx = ToolContext {
@@ -1566,9 +1580,22 @@ pub async fn run_query_loop(
                                 invalid_tool_input_result(&tool_name, err)
                             } else if batch_ctx.batch_rejection.is_rejected() {
                                 ToolResult::error(claurst_tools::BATCH_REJECTED_MSG)
+                            } else if cancelled {
+                                ToolResult::error(TOOL_CANCELLED_MSG)
                             } else {
-                                run_tool_with_hooks(&tool_name, tool_input, tools, &batch_ctx).await
+                                // Raced against the cancel token (#218), as the
+                                // Anthropic path does: a stop no longer waits for
+                                // a long command (a GUI program that never exits
+                                // held a stop for the command's whole timeout).
+                                let run = run_tool_with_hooks(&tool_name, tool_input.clone(), tools, &batch_ctx);
+                                let (mut results, was_cancelled) =
+                                    run_tool_batch(vec![run], &tool_ctx.cancel_token).await;
+                                cancelled |= was_cancelled;
+                                results.pop().unwrap_or_else(|| ToolResult::error(TOOL_CANCELLED_MSG))
                             };
+                            // A re-read of lines the history already shows comes back as a marker.
+                            let mut result = result;
+                            runner::reads::trim_reread(&tool_name, &tool_input, &mut result, &messages);
                             if let Some(ref tx) = event_tx {
                                 let _ = tx.send(QueryEvent::ToolEnd {
                                     tool_name: tool_name.clone(),
@@ -1605,6 +1632,9 @@ pub async fn run_query_loop(
                         }
                         messages.push(results_msg);
                         persist_step(config, messages);
+                        if cancelled {
+                            return QueryOutcome::Cancelled;
+                        }
                         continue; // loop for next turn
                     }
 
@@ -1902,6 +1932,11 @@ pub async fn run_query_loop(
             }
         }
 
+        // Cache warm-up: the request is what mattered; keep nothing.
+        if config.warm_only {
+            return QueryOutcome::EndTurn { message: assistant_msg, usage };
+        }
+
         // Append assistant message to conversation
         messages.push(assistant_msg.clone());
         persist_step(config, messages);
@@ -2196,6 +2231,10 @@ pub async fn run_query_loop(
                     if let (false, PreToolUse::Run { input, .. }) = (batch_cancelled, &p.call) {
                         post_tool_use(&p.name, input, &mut result, tool_ctx).await;
                     }
+                    // A re-read of lines the history already shows comes back as a marker.
+                    if let PreToolUse::Run { input, .. } = &p.call {
+                        runner::reads::trim_reread(&p.name, input, &mut result, &messages);
+                    }
 
                     if let Some(ref tx) = event_tx {
                         let _ = tx.send(QueryEvent::ToolEnd {
@@ -2468,6 +2507,7 @@ mod tests {
             auto_compact: true,
             session_journal: None,
             is_subagent: false,
+            warm_only: false,
             sandbox_state: None,
         }
     }
@@ -2645,6 +2685,19 @@ mod tests {
         let err_outcome = QueryOutcome::Error(claurst_core::error::ClaudeError::RateLimit);
         let s2 = format!("{:?}", err_outcome);
         assert!(s2.contains("Error"));
+    }
+
+    #[test]
+    fn test_self_hosted_providers_get_the_effort_as_reasoning_effort() {
+        use claurst_core::effort::EffortLevel;
+        let options = build_provider_options("custom-openai", "code", Some(EffortLevel::Low), None);
+        assert_eq!(options["reasoningEffort"], "low");
+        let options = build_provider_options("llamacpp", "qwen3", Some(EffortLevel::Max), None);
+        assert_eq!(options["reasoningEffort"], "high");
+        // No effort chosen: nothing is sent, the server decides.
+        assert!(build_provider_options("custom-openai", "code", None, None).is_null());
+        // A hosted provider is unchanged (only its reasoning models get the field).
+        assert!(build_provider_options("groq", "llama-3", Some(EffortLevel::Low), None).is_null());
     }
 
     #[test]
